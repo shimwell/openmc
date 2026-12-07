@@ -1722,8 +1722,8 @@ double StellaratorSource::eval_density(int bin, double t, double theta,
     // derivatives are the surface differences divided by the bin width.
     // Angular derivatives act on the Fourier basis and introduce a factor of
     // m.
-    auto add_series = [&](int q, bool cosine, double& f, double& fr,
-                        double& ft) {
+    auto add_series = [&](
+                        int q, bool cosine, double& f, double& fr, double& ft) {
       // cos_k = sum_n x_n cos(m*theta - n*phi) on surface k, and likewise
       // sin_k
       double cos_0 = cm * sum0[q] + sm * sum0[q + 1];
