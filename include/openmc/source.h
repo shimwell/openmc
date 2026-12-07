@@ -188,7 +188,8 @@ protected:
   SourceSite sample(uint64_t* seed) const override;
 
 private:
-  vector<SourceSite> sites_; //!< Source sites
+  vector<SourceSite> sites_;    //!< Source sites
+  vector<double> sampling_cdf_; //!< Optional weighted, unit-particle sampling
 };
 
 //==============================================================================
@@ -502,6 +503,14 @@ private:
   vector<double> rmns_; //!< sin coefficients of R (non-symmetric only)
   vector<double> zmnc_; //!< cos coefficients of Z (non-symmetric only)
   bool asym_ {false};   //!< Whether non-stellarator-symmetric terms present
+
+  // Coefficients at each surface arranged densely by poloidal mode m = 0, ...,
+  // m_max and toroidal mode magnitude |n| = 0, ..., n_max. For each mode and
+  // each of the tables x = rmnc, zmns (then rmns, zmnc), holds the pair
+  // (x_n + x_-n, x_n - x_-n).
+  vector<double> coeffs_;
+  int m_max_ {0}; //!< Largest poloidal mode number
+  int n_max_ {0}; //!< Largest magnitude of the toroidal mode numbers
 
   // Energy distribution(s): either 1 for all rho, or one per rho point
   vector<unique_ptr<Distribution>> energy_dists_;
