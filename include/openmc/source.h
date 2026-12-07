@@ -503,6 +503,13 @@ private:
   vector<double> zmnc_; //!< cos coefficients of Z (non-symmetric only)
   bool asym_ {false};   //!< Whether non-stellarator-symmetric terms present
 
+  // Coefficients at each surface arranged densely by poloidal mode m = 0, ...,
+  // m_max and toroidal mode n = -n_max, ..., n_max, with (rmnc, zmns) or
+  // (rmnc, zmns, rmns, zmnc) interleaved for each mode
+  vector<double> coeffs_;
+  int m_max_ {0}; //!< Largest poloidal mode number
+  int n_max_ {0}; //!< Largest magnitude of the toroidal mode numbers
+
   // Energy distribution(s): either 1 for all rho, or one per rho point
   vector<unique_ptr<Distribution>> energy_dists_;
 
