@@ -1411,6 +1411,7 @@ StellaratorSource::StellaratorSource(pugi::xml_node node) : Source(node)
   angle_ = UPtrAngle {new Isotropic()};
 
   precompute_sampling_distributions();
+  pack_coefficients();
 }
 
 void StellaratorSource::precompute_sampling_distributions()
@@ -1425,16 +1426,12 @@ void StellaratorSource::precompute_sampling_distributions()
   // bandwidth integrates it exactly (discrete Fourier orthogonality). The
   // denser grid below also resolves every density Fourier coefficient used
   // to construct the angular cell bounds (more than twice the bandwidth).
-  int m_max = 0;
-  int n_max = 0;
   for (size_t k = 0; k < n_modes; ++k) {
-    m_max = std::max(m_max, mode_m_[k]);
-    n_max = std::max(n_max, std::abs(mode_n_[k]));
+    m_max_ = std::max(m_max_, mode_m_[k]);
+    n_max_ = std::max(n_max_, std::abs(mode_n_[k]));
   }
-  m_max_ = m_max;
-  n_max_ = n_max;
-  int n_theta = std::max(64, 8 * m_max);
-  int n_zeta = std::max(64, 8 * n_max);
+  int n_theta = std::max(64, 8 * m_max_);
+  int n_zeta = std::max(64, 8 * n_max_);
   size_t n_grid = static_cast<size_t>(n_theta) * n_zeta;
 
   // Per-mode trigonometric tables on the angle grid (zeta spans one field
@@ -1514,7 +1511,7 @@ void StellaratorSource::precompute_sampling_distributions()
   tensor::Tensor<double> negative_bounds({n_bins, size_t {3}, n_cells});
   angular_cells_.resize(n_bins);
   angular_totals_.resize(n_bins);
-  AngularBounds bounds(n_theta, n_zeta, 3 * m_max, 3 * n_max);
+  AngularBounds bounds(n_theta, n_zeta, 3 * m_max_, 3 * n_max_);
   array<vector<double>, 3> controls;
   for (auto& v : controls)
     v.resize(n_grid);
@@ -1644,114 +1641,153 @@ void StellaratorSource::precompute_sampling_distributions()
   }
   // Select intervals by integrated probability, including their radial widths.
   radial_bins_.assign({masses.data(), masses.size()});
+}
 
-  // Gather the coefficients into a table that is dense in (m, |n|) so that the
-  // density can be evaluated at sampling time with harmonic recurrences
-  // rather than a sine and cosine per mode. Since cos(n*phi) is even and
-  // sin(n*phi) is odd in n, each table x is stored as the pair
-  // (x_n + x_-n, x_n - x_-n) multiplying cos(n*phi) and sin(n*phi) for n >= 0.
-  // Modes that are absent are zero and repeated modes are summed.
-  int stride = asym_ ? 8 : 4;
-  size_t surface_size = static_cast<size_t>(m_max + 1) * (n_max + 1) * stride;
-  coeffs_.assign(n_rho * surface_size, 0.0);
-  for (size_t i = 0; i < n_rho; ++i) {
+void StellaratorSource::pack_coefficients()
+{
+  size_t n_modes = mode_m_.size();
+  size_t rows = static_cast<size_t>(m_max_) + 1;
+  size_t cols = static_cast<size_t>(n_max_) + 1;
+
+  // Direct evaluation is faster for short or sparse mode lists. Sampling
+  // benchmarks suggest budgeting four recurrence steps per input mode,
+  // with three steps of overhead per poloidal row.
+  if (n_modes < 8 || rows * (cols + 3) >= 4 * n_modes)
+    return;
+
+  int stride = asym_ ? 4 : 2;
+  size_t bin_size = rows * cols * stride;
+  size_t n_bins = rho_.size() - 1;
+  coeffs_.resize(n_bins * bin_size);
+  for (size_t b = 0; b < n_bins; ++b) {
     for (size_t k = 0; k < n_modes; ++k) {
       int n = mode_n_[k];
-      double* c = &coeffs_[i * surface_size +
-                           (mode_m_[k] * (n_max + 1) + std::abs(n)) * stride];
+      size_t index = mode_m_[k] * cols + std::abs(n);
+      Harmonic* c = &coeffs_[b * bin_size + index * stride];
       double sign = (n > 0) - (n < 0);
-      size_t j = i * n_modes + k;
-      c[0] += rmnc_[j];
-      c[1] += sign * rmnc_[j];
-      c[2] += zmns_[j];
-      c[3] += sign * zmns_[j];
+      size_t j = b * n_modes + k;
+
+      // Difference each coefficient before summing modes. Subtracting the
+      // evaluated surfaces loses precision for closely spaced rho points.
+      auto pack = [&](Harmonic& h, const vector<double>& x) {
+        double dx = x[j + n_modes] - x[j];
+        h.even += x[j];
+        h.odd += sign * x[j];
+        h.d_even += dx;
+        h.d_odd += sign * dx;
+      };
+      pack(c[0], rmnc_);
+      pack(c[1], zmns_);
       if (asym_) {
-        c[4] += rmns_[j];
-        c[5] += sign * rmns_[j];
-        c[6] += zmnc_[j];
-        c[7] += sign * zmnc_[j];
+        pack(c[2], rmns_);
+        pack(c[3], zmnc_);
       }
     }
   }
+
+  // Only the packed table is needed after setup for a dense source.
+  mode_m_ = vector<int> {};
+  mode_n_ = vector<int> {};
+  rmnc_ = vector<double> {};
+  zmns_ = vector<double> {};
+  rmns_ = vector<double> {};
+  zmnc_ = vector<double> {};
 }
 
 double StellaratorSource::eval_density(int bin, double t, double theta,
   double zeta, double* R_out, double* Z_out) const
 {
-  int stride = asym_ ? 8 : 4;
-  size_t surface_size = static_cast<size_t>(m_max_ + 1) * (n_max_ + 1) * stride;
-  const double* a0 = &coeffs_[bin * surface_size];
-  const double* a1 = a0 + surface_size;
   double inv_drho = 1.0 / (rho_[bin + 1] - rho_[bin]);
 
-  // The harmonics cos/sin(m*theta) and cos/sin(n*phi) are generated by
-  // rotating through the unit angle, so that only two sine/cosine pairs are
-  // evaluated regardless of the number of Fourier modes.
-  double phi = num_field_periods_ * zeta;
-  double cos_theta = std::cos(theta);
-  double sin_theta = std::sin(theta);
-  double cos_phi = std::cos(phi);
-  double sin_phi = std::sin(phi);
-
-  // Accumulate positions and derivatives; suffixes r and t denote rho and
-  // theta.
+  // Accumulate positions and their rho (r) and theta (t) derivatives.
   double R = 0.0, Rr = 0.0, Rt = 0.0;
   double Z = 0.0, Zr = 0.0, Zt = 0.0;
-  double cm = 1.0, sm = 0.0;
-  for (int m = 0; m <= m_max_; ++m) {
-    // For each coefficient table x, sum x_n*cos(n*phi) and x_n*sin(n*phi)
-    // over the toroidal modes on the two surfaces bracketing the radial bin.
-    array<double, 8> sum0 {}, sum1 {};
-    double cn = 1.0, sn = 0.0;
-    for (int n = 0; n <= n_max_; ++n) {
-      for (int q = 0; q < stride; q += 2) {
-        sum0[q] += a0[q] * cn;
-        sum0[q + 1] += a0[q + 1] * sn;
-        sum1[q] += a1[q] * cn;
-        sum1[q + 1] += a1[q + 1] * sn;
+  if (coeffs_.empty()) {
+    size_t n_modes = mode_m_.size();
+    for (size_t k = 0; k < n_modes; ++k) {
+      size_t j = bin * n_modes + k;
+      double m = mode_m_[k];
+      double n = mode_n_[k];
+      double angle = m * theta - n * num_field_periods_ * zeta;
+      double c = std::cos(angle);
+      double s = std::sin(angle);
+      auto add_mode = [&](const vector<double>& x, double basis, double deriv,
+                        double& f, double& fr, double& ft) {
+        double dx = x[j + n_modes] - x[j];
+        double value = x[j] + t * dx;
+        f += value * basis;
+        fr += dx * inv_drho * basis;
+        ft += m * value * deriv;
+      };
+      add_mode(rmnc_, c, -s, R, Rr, Rt);
+      add_mode(zmns_, s, c, Z, Zr, Zt);
+      if (asym_) {
+        add_mode(rmns_, s, c, R, Rr, Rt);
+        add_mode(zmnc_, c, -s, Z, Zr, Zt);
       }
-      a0 += stride;
-      a1 += stride;
-      double cn_next = cn * cos_phi - sn * sin_phi;
-      sn = sn * cos_phi + cn * sin_phi;
-      cn = cn_next;
     }
+  } else {
+    int stride = asym_ ? 4 : 2;
+    size_t bin_size = static_cast<size_t>(m_max_ + 1) * (n_max_ + 1) * stride;
+    const Harmonic* a = &coeffs_[bin * bin_size];
 
-    // Combine with the poloidal harmonic using the angle-difference
-    // identities. The coefficients are interpolated in t; their rho
-    // derivatives are the surface differences divided by the bin width.
-    // Angular derivatives act on the Fourier basis and introduce a factor of
-    // m.
-    auto add_series = [&](
-                        int q, bool cosine, double& f, double& fr, double& ft) {
-      // cos_k = sum_n x_n cos(m*theta - n*phi) on surface k, and likewise
-      // sin_k
-      double cos_0 = cm * sum0[q] + sm * sum0[q + 1];
-      double cos_1 = cm * sum1[q] + sm * sum1[q + 1];
-      double sin_0 = sm * sum0[q] - cm * sum0[q + 1];
-      double sin_1 = sm * sum1[q] - cm * sum1[q + 1];
-      if (cosine) {
-        f += cos_0 + t * (cos_1 - cos_0);
-        fr += (cos_1 - cos_0) * inv_drho;
-        ft -= m * (sin_0 + t * (sin_1 - sin_0));
-      } else {
-        f += sin_0 + t * (sin_1 - sin_0);
-        fr += (sin_1 - sin_0) * inv_drho;
-        ft += m * (cos_0 + t * (cos_1 - cos_0));
+    // Generate harmonics by rotating through the unit angle. Only two
+    // sine/cosine pairs are needed regardless of the number of modes.
+    double phi = num_field_periods_ * zeta;
+    double cos_theta = std::cos(theta);
+    double sin_theta = std::sin(theta);
+    double cos_phi = std::cos(phi);
+    double sin_phi = std::sin(phi);
+    double cm = 1.0, sm = 0.0;
+    for (int m = 0; m <= m_max_; ++m) {
+      // cos(n*phi) is even in n and sin(n*phi) is odd, so each pair
+      // of toroidal modes contributes through its sum and difference.
+      array<Harmonic, 4> sums {};
+      double cn = 1.0, sn = 0.0;
+      for (int n = 0; n <= n_max_; ++n) {
+        for (int q = 0; q < stride; ++q) {
+          sums[q].even += a[q].even * cn;
+          sums[q].odd += a[q].odd * sn;
+          sums[q].d_even += a[q].d_even * cn;
+          sums[q].d_odd += a[q].d_odd * sn;
+        }
+        a += stride;
+        double cn_next = cn * cos_phi - sn * sin_phi;
+        sn = sn * cos_phi + cn * sin_phi;
+        cn = cn_next;
       }
-    };
-    add_series(0, true, R, Rr, Rt);
-    add_series(2, false, Z, Zr, Zt);
-    if (asym_) {
-      // Add the sine-R and cosine-Z terms for non-stellarator-symmetric shapes.
-      add_series(4, false, R, Rr, Rt);
-      add_series(6, true, Z, Zr, Zt);
-    }
 
-    double cm_next = cm * cos_theta - sm * sin_theta;
-    sm = sm * cos_theta + cm * sin_theta;
-    cm = cm_next;
+      // Combine the toroidal sums with the poloidal harmonic using the
+      // angle-difference identities, then interpolate in the radial bin.
+      auto add_series = [&](const Harmonic& h, bool cosine, double& f,
+                          double& fr, double& ft) {
+        double c = cm * h.even + sm * h.odd;
+        double s = sm * h.even - cm * h.odd;
+        double dc = cm * h.d_even + sm * h.d_odd;
+        double ds = sm * h.d_even - cm * h.d_odd;
+        if (cosine) {
+          f += c + t * dc;
+          fr += dc * inv_drho;
+          ft -= m * (s + t * ds);
+        } else {
+          f += s + t * ds;
+          fr += ds * inv_drho;
+          ft += m * (c + t * dc);
+        }
+      };
+      add_series(sums[0], true, R, Rr, Rt);
+      add_series(sums[1], false, Z, Zr, Zt);
+      if (asym_) {
+        add_series(sums[2], false, R, Rr, Rt);
+        add_series(sums[3], true, Z, Zr, Zt);
+      }
+
+      double cm_next = cm * cos_theta - sm * sin_theta;
+      sm = sm * cos_theta + cm * sin_theta;
+      cm = cm_next;
+    }
   }
+
   // Reuse the evaluated position when an angular proposal is accepted.
   if (R_out)
     *R_out = R;
