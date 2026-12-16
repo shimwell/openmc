@@ -194,6 +194,68 @@ def test_stellarator_source_axisymmetric_sampling(run_in_tmpdir):
     assert_sample_mean(major_r, r0 + a**2 / (4.0 * r0))
 
 
+def test_stellarator_source_thin_radial_bins(run_in_tmpdir):
+    """Closely spaced, nested circles must retain a positive Jacobian."""
+    h = 2.0**-37
+    rho = np.array([0., 0.5, 0.5 + h, 0.5 + 2*h, 1.])
+    # The center moves at hypot(80, dz) < 100 as the radius grows at 100.
+    # Subtracting surface values loses precision where the circles are closest.
+    dz = 60. - 2.0**-11
+    # Keep the full m <= 2, |n| <= 1 basis to exercise the dense evaluator.
+    rmnc = np.zeros((len(rho), 8))
+    zmns = np.zeros_like(rmnc)
+    zmnc = np.zeros_like(rmnc)
+    rmnc[:, 0] = 600. + 80 * rho
+    zmnc[:, 0] = dz * rho
+    rmnc[:, 3] = zmns[:, 3] = 100 * rho
+    src = make_source(
+        rho=rho, emission_density=[0., 0., 1., 0., 0.],
+        mode_m=[0, 0, 1, 1, 1, 2, 2, 2], mode_n=[0, 1, -1, 0, 1, -1, 0, 1],
+        rmnc=rmnc, zmns=zmns, rmns=np.zeros_like(rmnc), zmnc=zmnc,
+        num_field_periods=1,
+        energy=openmc.stats.delta_function(14.08e6),
+    )
+    # This seed proposes a point near the minimum of the Jacobian.
+    sites = make_model(src).sample_external_source(
+        16, prn_seed=12240, as_array=True)
+    x, y, z = sites['r'].T
+    r = np.hypot(x, y)
+    # All births must lie between the inner and outer emitting circles.
+    inner, outer = rho[1], rho[3]
+    d_inner = np.hypot(r - 600 - 80*inner, z - dz*inner)
+    d_outer = np.hypot(r - 600 - 80*outer, z - dz*outer)
+    assert np.all(d_inner >= 100*inner - 1e-12)
+    assert np.all(d_outer <= 100*outer + 1e-12)
+
+
+@pytest.mark.parametrize('asymmetric', [False, True])
+def test_stellarator_source_repeated_harmonics(run_in_tmpdir, asymmetric):
+    """Splitting the (3, ±3) harmonics must preserve the sampled sites."""
+    rho = np.array([0., 0.5, 1.])
+
+    def sample(copies):
+        def coefficients(fundamental, positive, negative):
+            pair = [positive / copies, negative / copies]
+            return np.outer(rho, [0., fundamental] + pair * copies)
+
+        rmnc = coefficients(100., 6., -3.)
+        rmnc[:, 0] = 600.
+        src = make_source(
+            rho=rho, emission_density=np.ones_like(rho),
+            mode_m=[0, 1] + [3, 3] * copies, mode_n=[0, 0] + [3, -3] * copies,
+            rmnc=rmnc, zmns=coefficients(80., 3., 6.),
+            rmns=coefficients(0., -3., 6.) if asymmetric else None,
+            zmnc=coefficients(0., 3., -3.) if asymmetric else None,
+            energy=openmc.stats.delta_function(14.08e6),
+        )
+        return make_model(src).sample_external_source(
+            256, prn_seed=127, as_array=True)['r']
+
+    # Four sparse modes and eight modes with repeated terms describe the
+    # same geometry and should accept the same proposals for a fixed seed.
+    np.testing.assert_allclose(sample(3), sample(1), atol=1e-10, rtol=1e-12)
+
+
 @pytest.mark.parametrize('nfp, orientation', [(1, 1), (3, -1)])
 def test_stellarator_source_angular_cells(run_in_tmpdir, nfp, orientation):
     """A phase-shifted tube has analytic angular and radial marginals.

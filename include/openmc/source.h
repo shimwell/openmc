@@ -467,6 +467,9 @@ private:
   //! alias tables for the quadratic Bernstein mixture
   void precompute_sampling_distributions();
 
+  //! Pack coefficients for harmonic recurrences when the modes are dense.
+  void pack_coefficients();
+
   //! Evaluate the (signed) joint density f = R * tau at a point
   //! \param bin Radial bin index (between rho grid points bin and bin+1)
   //! \param t Interpolation parameter within the bin, in [0, 1]
@@ -502,6 +505,17 @@ private:
   vector<double> rmns_; //!< sin coefficients of R (non-symmetric only)
   vector<double> zmnc_; //!< cos coefficients of Z (non-symmetric only)
   bool asym_ {false};   //!< Whether non-stellarator-symmetric terms present
+
+  // Dense representation for sampling. For each radial interval, store the
+  // even and odd combinations of the +n and -n coefficients at its lower
+  // surface and their changes across the interval.
+  struct Harmonic {
+    double even {0.0}, odd {0.0};
+    double d_even {0.0}, d_odd {0.0};
+  };
+  vector<Harmonic> coeffs_; //!< Empty when sampling the original sparse modes
+  int m_max_ {0};           //!< Largest poloidal mode number
+  int n_max_ {0};           //!< Largest magnitude of the toroidal mode numbers
 
   // Energy distribution(s): either 1 for all rho, or one per rho point
   vector<unique_ptr<Distribution>> energy_dists_;
