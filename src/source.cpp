@@ -19,6 +19,7 @@
 #include "openmc/bank.h"
 #include "openmc/capi.h"
 #include "openmc/cell.h"
+#include "openmc/chain.h"
 #include "openmc/constants.h"
 #include "openmc/container_util.h"
 #include "openmc/error.h"
@@ -517,6 +518,9 @@ FileSource::FileSource(const std::string& path)
 
 void FileSource::load_sites_from_file(const std::string& path)
 {
+  sites_.clear();
+  sampling_cdf_.clear();
+
   // If MCPL file, use the dedicated file reader
   if (ends_with(path, ".mcpl") || ends_with(path, ".mcpl.gz")) {
     sites_ = mcpl_source_sites(path);
@@ -538,12 +542,151 @@ void FileSource::load_sites_from_file(const std::string& path)
       fatal_error("Specified starting source file not a source file type.");
     }
 
+    // Validate the bank rank before read_source_bank reads into its buffer.
+    hid_t bank = open_dataset(file_id, "source_bank");
+    auto bank_shape = object_shape(bank);
+    close_dataset(bank);
+    if (bank_shape.size() != 1) {
+      fatal_error("FileSource source_bank must be one-dimensional.");
+    }
+
     // Read in the source particles
     read_source_bank(file_id, sites_, false);
+
+    // Ordinary source files omit parent tags. A D1S bank stores them separately
+    // by name, since chain indices are not stable between models. Chain data
+    // is loaded before settings/sources in both XML initialization paths.
+    bool has_names = object_exists(file_id, "parent_names");
+    bool has_parents = object_exists(file_id, "parent_nuclide");
+    if (has_names != has_parents) {
+      fatal_error("FileSource requires both parent_names and parent_nuclide "
+                  "when either dataset is present.");
+    }
+
+    auto open_vector = [&](const char* name, hsize_t size) {
+      hid_t dataset = open_dataset(file_id, name);
+      auto shape = object_shape(dataset);
+      if (shape.size() != 1 || shape[0] != size) {
+        fatal_error(fmt::format("FileSource {} must be a one-dimensional "
+                                "array with {} entries.",
+          name, size));
+      }
+      return dataset;
+    };
+
+    if (has_names) {
+      hid_t names_dataset = open_dataset(file_id, "parent_names");
+      auto shape = object_shape(names_dataset);
+      if (shape.size() != 1)
+        fatal_error("FileSource parent_names must be one-dimensional.");
+      hid_t string_type = H5Dget_type(names_dataset);
+      if (H5Tget_class(string_type) != H5T_STRING)
+        fatal_error("FileSource parent_names must contain strings.");
+
+      // Accept both the fixed-width strings written by capture and variable-
+      // length strings that may be produced by Python source composition.
+      vector<std::string> names(shape[0]);
+      if (!names.empty()) {
+        if (H5Tis_variable_str(string_type) > 0) {
+          vector<char*> strings(names.size(), nullptr);
+          if (H5Dread(names_dataset, string_type, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                strings.data()) < 0)
+            fatal_error("Could not read FileSource parent_names.");
+          for (size_t i = 0; i < names.size(); ++i)
+            names[i] = strings[i] ? strings[i] : "";
+          hid_t space = H5Dget_space(names_dataset);
+          H5Dvlen_reclaim(string_type, space, H5P_DEFAULT, strings.data());
+          H5Sclose(space);
+        } else {
+          size_t width = H5Tget_size(string_type);
+          vector<char> strings(names.size() * width);
+          if (H5Dread(names_dataset, string_type, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                strings.data()) < 0)
+            fatal_error("Could not read FileSource parent_names.");
+          for (size_t i = 0; i < names.size(); ++i) {
+            const char* start = strings.data() + i * width;
+            names[i].assign(start, std::find(start, start + width, '\0'));
+            if (H5Tget_strpad(string_type) == H5T_STR_SPACEPAD) {
+              auto end = names[i].find_last_not_of(' ');
+              names[i].erase(end == std::string::npos ? 0 : end + 1);
+            }
+          }
+        }
+      }
+      H5Tclose(string_type);
+      close_dataset(names_dataset);
+
+      vector<int> parent_map;
+      parent_map.reserve(names.size());
+      for (const auto& name : names) {
+        auto it = data::chain_nuclide_map.find(name);
+        if (it == data::chain_nuclide_map.end()) {
+          fatal_error(fmt::format("FileSource decay parent '{}' is not in the "
+                                  "loaded chain. Set OPENMC_CHAIN_FILE to a "
+                                  "chain containing the source parents.",
+            name));
+        }
+        parent_map.push_back(it->second);
+      }
+
+      hid_t parents_dataset = open_vector("parent_nuclide", sites_.size());
+      hid_t parent_type = H5Dget_type(parents_dataset);
+      if (H5Tget_class(parent_type) != H5T_INTEGER)
+        fatal_error("FileSource parent_nuclide must contain integer indices.");
+      H5Tclose(parent_type);
+      vector<int64_t> parents;
+      read_dataset(parents_dataset, parents);
+      close_dataset(parents_dataset);
+      for (size_t i = 0; i < sites_.size(); ++i) {
+        if (parents[i] < 0 || parents[i] >= parent_map.size()) {
+          fatal_error(
+            "FileSource parent_nuclide index is outside parent_names.");
+        }
+        sites_[i].parent_nuclide = parent_map[parents[i]];
+      }
+    }
+
+    if (object_exists(file_id, "sampling_weights")) {
+      hid_t dataset = open_vector("sampling_weights", sites_.size());
+      hid_t type = H5Dget_type(dataset);
+      if (H5Tget_class(type) != H5T_FLOAT)
+        fatal_error("FileSource sampling_weights must contain "
+                    "floating-point values.");
+      H5Tclose(type);
+      vector<double> weights;
+      read_dataset(dataset, weights);
+      close_dataset(dataset);
+
+      double max_weight = 0.0;
+      for (double weight : weights) {
+        if (!std::isfinite(weight) || weight < 0.0) {
+          fatal_error("FileSource sampling_weights must be finite and "
+                      "nonnegative.");
+        }
+        max_weight = std::max(max_weight, weight);
+      }
+      if (max_weight == 0.0)
+        fatal_error("FileSource sampling_weights must have a positive sum.");
+
+      // Scale before summing to avoid overflow for large physical rates.
+      long double total = 0.0L;
+      for (double weight : weights)
+        total += static_cast<long double>(weight) / max_weight;
+      long double cumulative = 0.0L;
+      sampling_cdf_.reserve(weights.size());
+      for (double weight : weights) {
+        cumulative += static_cast<long double>(weight) / max_weight;
+        sampling_cdf_.push_back(static_cast<double>(cumulative / total));
+      }
+      sampling_cdf_.back() = 1.0;
+    }
 
     // Close file
     file_close(file_id);
   }
+
+  if (sites_.empty())
+    fatal_error("FileSource cannot sample an empty source bank.");
 
   // Make sure particles in source file have valid types. If any particle is a
   // photon, electron, or positron, enable photon transport so that the
@@ -560,9 +703,18 @@ void FileSource::load_sites_from_file(const std::string& path)
 
 SourceSite FileSource::sample(uint64_t* seed) const
 {
-  // Sample a particle randomly from list
-  size_t i_site = sites_.size() * prn(seed);
+  // Preserve uniform sampling and stored site weights for ordinary files.
+  // Weighted replay represents the emission distribution with unit particles;
+  // absolute physical source-rate scaling is performed by the caller.
+  double xi = prn(seed);
+  size_t i_site =
+    sampling_cdf_.empty()
+      ? static_cast<size_t>(sites_.size() * xi)
+      : std::upper_bound(sampling_cdf_.begin(), sampling_cdf_.end(), xi) -
+          sampling_cdf_.begin();
   SourceSite site = sites_[i_site];
+  if (!sampling_cdf_.empty())
+    site.wgt = 1.0;
 
   // Surface source files store unsigned surface IDs. If the ID refers to a CSG
   // surface containing the source site, determine the signed half-space from
@@ -1431,6 +1583,8 @@ void StellaratorSource::precompute_sampling_distributions()
     m_max = std::max(m_max, mode_m_[k]);
     n_max = std::max(n_max, std::abs(mode_n_[k]));
   }
+  m_max_ = m_max;
+  n_max_ = n_max;
   int n_theta = std::max(64, 8 * m_max);
   int n_zeta = std::max(64, 8 * n_max);
   size_t n_grid = static_cast<size_t>(n_theta) * n_zeta;
@@ -1642,59 +1796,113 @@ void StellaratorSource::precompute_sampling_distributions()
   }
   // Select intervals by integrated probability, including their radial widths.
   radial_bins_.assign({masses.data(), masses.size()});
+
+  // Gather the coefficients into a table that is dense in (m, |n|) so that the
+  // density can be evaluated at sampling time with harmonic recurrences
+  // rather than a sine and cosine per mode. Since cos(n*phi) is even and
+  // sin(n*phi) is odd in n, each table x is stored as the pair
+  // (x_n + x_-n, x_n - x_-n) multiplying cos(n*phi) and sin(n*phi) for n >= 0.
+  // Modes that are absent are zero and repeated modes are summed.
+  int stride = asym_ ? 8 : 4;
+  size_t surface_size = static_cast<size_t>(m_max + 1) * (n_max + 1) * stride;
+  coeffs_.assign(n_rho * surface_size, 0.0);
+  for (size_t i = 0; i < n_rho; ++i) {
+    for (size_t k = 0; k < n_modes; ++k) {
+      int n = mode_n_[k];
+      double* c = &coeffs_[i * surface_size +
+                           (mode_m_[k] * (n_max + 1) + std::abs(n)) * stride];
+      double sign = (n > 0) - (n < 0);
+      size_t j = i * n_modes + k;
+      c[0] += rmnc_[j];
+      c[1] += sign * rmnc_[j];
+      c[2] += zmns_[j];
+      c[3] += sign * zmns_[j];
+      if (asym_) {
+        c[4] += rmns_[j];
+        c[5] += sign * rmns_[j];
+        c[6] += zmnc_[j];
+        c[7] += sign * zmnc_[j];
+      }
+    }
+  }
 }
 
 double StellaratorSource::eval_density(int bin, double t, double theta,
   double zeta, double* R_out, double* Z_out) const
 {
-  size_t n_modes = mode_m_.size();
-  // Coefficients at the two surfaces bracketing the sampled radial position
-  const double* rc0 = &rmnc_[bin * n_modes];
-  const double* rc1 = &rmnc_[(bin + 1) * n_modes];
-  const double* zs0 = &zmns_[bin * n_modes];
-  const double* zs1 = &zmns_[(bin + 1) * n_modes];
-  const double* rs0 = asym_ ? &rmns_[bin * n_modes] : nullptr;
-  const double* rs1 = asym_ ? &rmns_[(bin + 1) * n_modes] : nullptr;
-  const double* zc0 = asym_ ? &zmnc_[bin * n_modes] : nullptr;
-  const double* zc1 = asym_ ? &zmnc_[(bin + 1) * n_modes] : nullptr;
+  int stride = asym_ ? 8 : 4;
+  size_t surface_size = static_cast<size_t>(m_max_ + 1) * (n_max_ + 1) * stride;
+  const double* a0 = &coeffs_[bin * surface_size];
+  const double* a1 = a0 + surface_size;
   double inv_drho = 1.0 / (rho_[bin + 1] - rho_[bin]);
+
+  // The harmonics cos/sin(m*theta) and cos/sin(n*phi) are generated by
+  // rotating through the unit angle, so that only two sine/cosine pairs are
+  // evaluated regardless of the number of Fourier modes.
+  double phi = num_field_periods_ * zeta;
+  double cos_theta = std::cos(theta);
+  double sin_theta = std::sin(theta);
+  double cos_phi = std::cos(phi);
+  double sin_phi = std::sin(phi);
 
   // Accumulate positions and derivatives; suffixes r and t denote rho and
   // theta.
   double R = 0.0, Rr = 0.0, Rt = 0.0;
   double Z = 0.0, Zr = 0.0, Zt = 0.0;
-  for (size_t k = 0; k < n_modes; ++k) {
-    double a = mode_m_[k] * theta - mode_n_[k] * num_field_periods_ * zeta;
-    double c = std::cos(a);
-    double s = std::sin(a);
-    double m = mode_m_[k];
+  double cm = 1.0, sm = 0.0;
+  for (int m = 0; m <= m_max_; ++m) {
+    // For each coefficient table x, sum x_n*cos(n*phi) and x_n*sin(n*phi)
+    // over the toroidal modes on the two surfaces bracketing the radial bin.
+    array<double, 8> sum0 {}, sum1 {};
+    double cn = 1.0, sn = 0.0;
+    for (int n = 0; n <= n_max_; ++n) {
+      for (int q = 0; q < stride; q += 2) {
+        sum0[q] += a0[q] * cn;
+        sum0[q + 1] += a0[q + 1] * sn;
+        sum1[q] += a1[q] * cn;
+        sum1[q + 1] += a1[q + 1] * sn;
+      }
+      a0 += stride;
+      a1 += stride;
+      double cn_next = cn * cos_phi - sn * sin_phi;
+      sn = sn * cos_phi + cn * sin_phi;
+      cn = cn_next;
+    }
 
-    // Interpolate coefficients in t; their rho derivatives are the surface
-    // differences divided by the bin width. Angular derivatives act on the
-    // Fourier basis and introduce a factor of m.
-    double drc = rc1[k] - rc0[k];
-    double rc = rc0[k] + t * drc;
-    double dzs = zs1[k] - zs0[k];
-    double zs = zs0[k] + t * dzs;
-    R += rc * c;
-    Rr += drc * inv_drho * c;
-    Rt -= m * rc * s;
-    Z += zs * s;
-    Zr += dzs * inv_drho * s;
-    Zt += m * zs * c;
+    // Combine with the poloidal harmonic using the angle-difference
+    // identities. The coefficients are interpolated in t; their rho
+    // derivatives are the surface differences divided by the bin width.
+    // Angular derivatives act on the Fourier basis and introduce a factor of
+    // m.
+    auto add_series = [&](int q, bool cosine, double& f, double& fr,
+                        double& ft) {
+      // cos_k = sum_n x_n cos(m*theta - n*phi) on surface k, and likewise
+      // sin_k
+      double cos_0 = cm * sum0[q] + sm * sum0[q + 1];
+      double cos_1 = cm * sum1[q] + sm * sum1[q + 1];
+      double sin_0 = sm * sum0[q] - cm * sum0[q + 1];
+      double sin_1 = sm * sum1[q] - cm * sum1[q + 1];
+      if (cosine) {
+        f += cos_0 + t * (cos_1 - cos_0);
+        fr += (cos_1 - cos_0) * inv_drho;
+        ft -= m * (sin_0 + t * (sin_1 - sin_0));
+      } else {
+        f += sin_0 + t * (sin_1 - sin_0);
+        fr += (sin_1 - sin_0) * inv_drho;
+        ft += m * (cos_0 + t * (cos_1 - cos_0));
+      }
+    };
+    add_series(0, true, R, Rr, Rt);
+    add_series(2, false, Z, Zr, Zt);
     if (asym_) {
       // Add the sine-R and cosine-Z terms for non-stellarator-symmetric shapes.
-      double drs = rs1[k] - rs0[k];
-      double rs = rs0[k] + t * drs;
-      double dzc = zc1[k] - zc0[k];
-      double zc = zc0[k] + t * dzc;
-      R += rs * s;
-      Rr += drs * inv_drho * s;
-      Rt += m * rs * c;
-      Z += zc * c;
-      Zr += dzc * inv_drho * c;
-      Zt -= m * zc * s;
+      add_series(4, false, R, Rr, Rt);
+      add_series(6, true, Z, Zr, Zt);
     }
+
+    double cm_next = cm * cos_theta - sm * sin_theta;
+    sm = sm * cos_theta + cm * sin_theta;
+    cm = cm_next;
   }
   // Reuse the evaluated position when an angular proposal is accepted.
   if (R_out)
